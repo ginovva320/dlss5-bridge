@@ -496,6 +496,13 @@ struct Layer
     Hook    vk_eval_c;
     Hook    vk_create;
     Hook    vk_create1;
+
+    // The game's own teardown, hooked only so it can wait for an evaluate that
+    // is still reading what it is about to free. See g_teardown_lock.
+    Hook    release;
+    Hook    destroy_params;
+    Hook    shutdown;
+    Hook    shutdown1;
     bool pending_retirement = false;
 };
 
@@ -583,6 +590,30 @@ struct NestGuard
 {
     NestGuard()  { ++g_nest; }
     ~NestGuard() { --g_nest; }
+};
+
+// A game can release its feature, destroy its parameters or shut NGX down from
+// one thread while its render thread is still inside an evaluate. The game's own
+// evaluate is over in microseconds and never loses that race. With the bridge in
+// the call the evaluate lasts milliseconds -- copies, a flush, a fence wait, the
+// D3D12 evaluate -- and reads the game's parameter block the whole time. A dump
+// of an exit crash shows the block freed under BridgeFrame, at its
+// gp->Get("DLSS.Render.Subrect.Dimensions.Width"): 0xC0000005 reading 0xFA8
+// inside _nvngx.dll's parameter map, on every exit.
+//
+// An outermost evaluate holds this shared for its whole length; the game's
+// teardown takes it exclusive, so it waits for the frame instead of freeing what
+// the frame is reading. After a Shutdown, evaluates are forwarded untouched until
+// the game creates a super-resolution feature again.
+static SRWLOCK                g_teardown_lock = SRWLOCK_INIT;
+static volatile LONG          g_ngx_down;
+static __declspec(thread) int g_in_eval;
+static __declspec(thread) int g_in_teardown;
+
+struct EvalGate
+{
+    EvalGate()  { AcquireSRWLockShared(&g_teardown_lock); ++g_in_eval; }
+    ~EvalGate() { --g_in_eval; ReleaseSRWLockShared(&g_teardown_lock); }
 };
 
 static volatile LONG g_in_flight_trampoline_calls = 0;
@@ -691,7 +722,9 @@ static bool HookRetire(Hook &h)
 static bool RetireLayerHooks(Layer &layer)
 {
     Hook *hooks[] = {&layer.eval, &layer.eval_c, &layer.create, &layer.vk_eval,
-                    &layer.vk_eval_c, &layer.vk_create, &layer.vk_create1};
+                    &layer.vk_eval_c, &layer.vk_create, &layer.vk_create1,
+                    &layer.release, &layer.destroy_params, &layer.shutdown,
+                    &layer.shutdown1};
     bool retired = true;
     for (Hook *hook : hooks) retired = HookRetire(*hook) && retired;
     return retired;
@@ -2262,6 +2295,17 @@ static NVSDK_NGX_Result ForwardEvaluate(Hook &h, const char *tag, ID3D11DeviceCo
         return inner;
     }
     NestGuard nest;
+    // After the nested return, so no thread takes this shared twice: a second
+    // shared acquire queued behind a waiting exclusive one never returns.
+    EvalGate gate;
+
+    if (g_ngx_down != 0)
+    {
+        if (g_ngx_cs_ready) EnterCriticalSection(&g_ngx_cs);
+        NVSDK_NGX_Result down = fwd(ctx, handle, p, cb);
+        if (g_ngx_cs_ready) LeaveCriticalSection(&g_ngx_cs);
+        return down;
+    }
 
     // Just Cause 3 recorded an evaluate arriving with handle=0x7 and params=0x1
     // fourteen milliseconds after a placeholder module was hooked: not pointers,
@@ -2500,6 +2544,8 @@ static NVSDK_NGX_Result ForwardCreate(Hook &h, ID3D11DeviceContext *ctx, int fea
     // renders on its own DLSS. A successful super-resolution create at an
     // address is exactly the event that invalidates an older entry for it.
     if (feature_id == 1 && r == NGX_SUCCESS && out != nullptr && *out != nullptr)
+        InterlockedExchange(&g_ngx_down, 0);
+    if (feature_id == 1 && r == NGX_SUCCESS && out != nullptr && *out != nullptr)
         BridgeNoteCreate(*out, p);
     if (feature_id == 1 && r == NGX_SUCCESS && out != nullptr && *out != nullptr)
         for (LONG i = 0; i < g_other_feature_count; ++i)
@@ -2534,6 +2580,36 @@ static NVSDK_NGX_Result ForwardVkCreate(Hook &h, void *cmd, int feature_id,
 static NVSDK_NGX_Result ForwardVkCreate1(Hook &h, void *dev, void *cmd, int feature_id,
                                          NVSDK_NGX_Parameter *p, NVSDK_NGX_Handle **out);
 
+typedef NVSDK_NGX_Result (*PFN_Shutdown)();
+typedef NVSDK_NGX_Result (*PFN_Shutdown1)(ID3D11Device *);
+typedef NVSDK_NGX_Result (*PFN_DestroyParameters)(NVSDK_NGX_Parameter *);
+typedef NVSDK_NGX_Result (*PFN_ReleaseFeature)(NVSDK_NGX_Handle *);
+
+// Waits for an in-flight evaluate, then forwards. Without the lock when this
+// thread cannot be racing one: it is inside an evaluate, or inside another
+// teardown (Shutdown implemented as Shutdown1). Taking it exclusive from inside
+// its own shared hold would never return.
+template <typename Call>
+static NVSDK_NGX_Result ForwardTeardown(Hook &h, bool shutdown, Call call)
+{
+    TrampolineCallGuard call_guard;
+    void *fwd = h.original ? h.original : h.target;
+    const bool lock = g_nest == 0 && g_in_eval == 0 && g_in_teardown == 0;
+
+    ++g_in_teardown;
+    if (lock)
+    {
+        AcquireSRWLockExclusive(&g_teardown_lock);
+        if (shutdown) InterlockedExchange(&g_ngx_down, 1);
+    }
+    if (g_ngx_cs_ready) EnterCriticalSection(&g_ngx_cs);
+    const NVSDK_NGX_Result r = call(fwd);
+    if (g_ngx_cs_ready) LeaveCriticalSection(&g_ngx_cs);
+    if (lock) ReleaseSRWLockExclusive(&g_teardown_lock);
+    --g_in_teardown;
+    return r;
+}
+
 // One detour per layer, because a detour has to know which layer's saved bytes
 // to restore before forwarding, and the entry point itself carries no way to
 // tell. Eight sets of three is duplication a macro can carry; the alternative is
@@ -2567,7 +2643,19 @@ static NVSDK_NGX_Result ForwardVkCreate1(Hook &h, void *dev, void *cmd, int feat
     { return ForwardVkCreate(g_layer[i].vk_create, c, f, p, o); }                    \
     static NVSDK_NGX_Result Detour_VkCreate1_##i(                                    \
         void *d, void *c, int f, NVSDK_NGX_Parameter *p, NVSDK_NGX_Handle **o)       \
-    { return ForwardVkCreate1(g_layer[i].vk_create1, d, c, f, p, o); }
+    { return ForwardVkCreate1(g_layer[i].vk_create1, d, c, f, p, o); }               \
+    static NVSDK_NGX_Result Detour_Release_##i(NVSDK_NGX_Handle *f)                  \
+    { return ForwardTeardown(g_layer[i].release, false, [f](void *t)                 \
+          { return reinterpret_cast<PFN_ReleaseFeature>(t)(f); }); }                 \
+    static NVSDK_NGX_Result Detour_DestroyParams_##i(NVSDK_NGX_Parameter *p)         \
+    { return ForwardTeardown(g_layer[i].destroy_params, false, [p](void *t)          \
+          { return reinterpret_cast<PFN_DestroyParameters>(t)(p); }); }              \
+    static NVSDK_NGX_Result Detour_Shutdown_##i()                                    \
+    { return ForwardTeardown(g_layer[i].shutdown, true, [](void *t)                  \
+          { return reinterpret_cast<PFN_Shutdown>(t)(); }); }                        \
+    static NVSDK_NGX_Result Detour_Shutdown1_##i(ID3D11Device *d)                    \
+    { return ForwardTeardown(g_layer[i].shutdown1, true, [d](void *t)                \
+          { return reinterpret_cast<PFN_Shutdown1>(t)(d); }); }
 
 LAYER_DETOURS(0) LAYER_DETOURS(1) LAYER_DETOURS(2)  LAYER_DETOURS(3)
 LAYER_DETOURS(4) LAYER_DETOURS(5) LAYER_DETOURS(6)  LAYER_DETOURS(7)
@@ -2584,13 +2672,21 @@ struct DetourSet
     void        *vk_eval_c;
     void        *vk_create;
     void        *vk_create1;
+    void        *release;
+    void        *destroy_params;
+    void        *shutdown;
+    void        *shutdown1;
 };
 
 #define LAYER_ENTRY(i) { &Detour_Evaluate_##i, &Detour_Evaluate_C_##i, &Detour_Create_##i, \
                          reinterpret_cast<void *>(&Detour_VkEvaluate_##i),                 \
                          reinterpret_cast<void *>(&Detour_VkEvaluate_C_##i),               \
                          reinterpret_cast<void *>(&Detour_VkCreate_##i),                   \
-                         reinterpret_cast<void *>(&Detour_VkCreate1_##i) }
+                         reinterpret_cast<void *>(&Detour_VkCreate1_##i),                  \
+                         reinterpret_cast<void *>(&Detour_Release_##i),                    \
+                         reinterpret_cast<void *>(&Detour_DestroyParams_##i),              \
+                         reinterpret_cast<void *>(&Detour_Shutdown_##i),                   \
+                         reinterpret_cast<void *>(&Detour_Shutdown1_##i) }
 static const DetourSet kDetour[kMaxLayers] = {
     LAYER_ENTRY(0), LAYER_ENTRY(1), LAYER_ENTRY(2),  LAYER_ENTRY(3),
     LAYER_ENTRY(4), LAYER_ENTRY(5), LAYER_ENTRY(6),  LAYER_ENTRY(7),
@@ -2858,6 +2954,22 @@ static int HookNewNgxModules(ScanModuleRefs &held)
             HookInstall(L.eval, eval, reinterpret_cast<void *>(kDetour[slot].eval));
         const bool ok_eval_c = eval_c != nullptr &&
             HookInstall(L.eval_c, eval_c, reinterpret_cast<void *>(kDetour[slot].eval_c));
+        // Only where the evaluate is hooked: the teardown waits on evaluates
+        // this layer would otherwise never see.
+        if (ok_eval || ok_eval_c)
+        {
+            const struct { const char *name; Hook *hook; void *detour; } teardown[] = {
+                { "NVSDK_NGX_D3D11_ReleaseFeature",    &L.release,        kDetour[slot].release },
+                { "NVSDK_NGX_D3D11_DestroyParameters", &L.destroy_params, kDetour[slot].destroy_params },
+                { "NVSDK_NGX_D3D11_Shutdown",          &L.shutdown,       kDetour[slot].shutdown },
+                { "NVSDK_NGX_D3D11_Shutdown1",         &L.shutdown1,      kDetour[slot].shutdown1 },
+            };
+            for (const auto &t : teardown)
+            {
+                void *fn = reinterpret_cast<void *>(GetProcAddress(mods[i], t.name));
+                if (fn != nullptr && !IsFillerStub(fn)) HookInstall(*t.hook, fn, t.detour);
+            }
+        }
         LeaveCriticalSection(&g_hook_cs);
 
         // "absent" rather than "FAILED" for a null CreateFeature, which used to be
